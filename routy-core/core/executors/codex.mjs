@@ -18,11 +18,54 @@ export function isCodexOAuth(node) {
 // astra, gpt-5.6-* and gpt-reserve are NOT lite.
 const CODEX_LITE_RE = /^gpt-6(?:\.\d+)?-(?:sol|terra|luna)$|^gpt-6\.3-astra$/;
 const CODEX_CLI_VERSION = "0.177.1";
+const CODEX_ALLOWED_FIELDS = new Set([
+  "model", "input", "instructions", "tools", "tool_choice", "stream", "store",
+  "reasoning", "service_tier", "include", "prompt_cache_key", "client_metadata",
+  "text", "parallel_tool_calls",
+]);
+const CODEX_HOSTED_TOOLS = new Set([
+  "image_generation", "web_search", "web_search_preview", "file_search",
+  "computer", "computer_use_preview", "code_interpreter", "mcp", "local_shell", "tool_search",
+]);
+const SERVER_ITEM_ID = /^(rs|fc|resp|msg)_/;
+
+function normalizeCodexInput(input) {
+  if (!Array.isArray(input)) return input;
+  return input.filter((item) => !(typeof item === "string" && SERVER_ITEM_ID.test(item))
+    && !(item && typeof item === "object" && item.type === "item_reference")).map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const copy = { ...item };
+    if (copy.role === "system" && (!copy.type || copy.type === "message")) copy.role = "developer";
+    if (typeof copy.id === "string" && SERVER_ITEM_ID.test(copy.id)) delete copy.id;
+    return copy;
+  });
+}
+
+function normalizeCodexTools(tools) {
+  if (!Array.isArray(tools)) return tools;
+  return tools.map((tool) => {
+    if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null;
+    if (tool.type === "namespace" || tool.type === "custom" || CODEX_HOSTED_TOOLS.has(tool.type)) return tool;
+    if (tool.type !== "function") return null;
+    const fn = tool.function && typeof tool.function === "object" ? tool.function : tool;
+    if (typeof fn.name !== "string" || !fn.name.trim()) return null;
+    return { type: "function", name: fn.name.trim().slice(0, 128),
+      ...(fn.description ? { description: fn.description } : {}),
+      parameters: fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} },
+      ...(typeof fn.strict === "boolean" ? { strict: fn.strict } : {}) };
+  }).filter(Boolean);
+}
 
 export function transformCodexBody(model, body) {
   const { max_output_tokens, max_tokens, max_completion_tokens, temperature, top_p, reasoning_effort, ...rest } = body;
   const upstreamModel = model.replace(/\[1m\]$/, "").replace(/^(gpt-5\.6-(?:sol|terra|luna))-review$/, "$1");
   const out = { ...rest, model: upstreamModel, instructions: body.instructions || "You are a helpful assistant.", stream: true, store: false };
+  out.input = normalizeCodexInput(out.input);
+  if (out.tools) {
+    out.tools = normalizeCodexTools(out.tools);
+    if (out.tool_choice && typeof out.tool_choice === "object" && out.tool_choice.type === "function"
+      && !out.tools.some((tool) => tool.name === out.tool_choice.name)) delete out.tool_choice;
+  }
 
   // The backend refuses the OpenAI parameter name outright — measured on the wire:
   // `{"detail":"Unsupported parameter: reasoning_effort"}`. Its vocabulary is the Responses
@@ -50,6 +93,7 @@ export function transformCodexBody(model, body) {
   if (out.reasoning && !(Array.isArray(out.include) && out.include.includes("reasoning.encrypted_content"))) {
     out.include = [...(Array.isArray(out.include) ? out.include : []), "reasoning.encrypted_content"];
   }
+  for (const key of Object.keys(out)) if (!CODEX_ALLOWED_FIELDS.has(key)) delete out[key];
   return out;
 }
 
@@ -58,6 +102,8 @@ export class CodexExecutor extends DefaultExecutor {
 
   buildHeaders(auth = null, contentType = null, extra = null) {
     const credentials = this.connection?.credentials;
+    const model = this._codexModel || "";
+    const lite = CODEX_LITE_RE.test(model);
     return {
       ...super.buildHeaders(auth, contentType, extra),
       ...(credentials?.accessToken ? { authorization: `Bearer ${credentials.accessToken}` } : {}),
@@ -65,6 +111,7 @@ export class CodexExecutor extends DefaultExecutor {
       accept: "text/event-stream",
       "User-Agent": `codex_cli_rs/${CODEX_CLI_VERSION}`,
       version: CODEX_CLI_VERSION,
+      ...(lite ? { "x-openai-internal-codex-responses-lite": "true" } : {}),
       originator: "codex_cli_rs",
     };
   }
@@ -82,6 +129,7 @@ export class CodexExecutor extends DefaultExecutor {
   }
 
   execute({ model, body, ...rest }) {
+    this._codexModel = model.replace(/\\[1m\\]$/, "");
     return super.execute({ ...rest, model, body: transformCodexBody(model, body), stream: true });
   }
 }
