@@ -16,7 +16,8 @@ export function isCodexOAuth(node) {
 // The set mirrors 9Router's registry (`open-sse/providers/registry/codex.js`,
 // `responsesLite: true`), the same source the rest of this backend contract came from:
 // astra, gpt-5.6-* and gpt-reserve are NOT lite.
-const CODEX_LITE_RE = /^gpt-6(?:\.\d+)?-(?:sol|terra|luna)$/;
+const CODEX_LITE_RE = /^gpt-6(?:\.\d+)?-(?:sol|terra|luna)$|^gpt-6\.3-astra$/;
+const CODEX_CLI_VERSION = "0.177.1";
 
 export function transformCodexBody(model, body) {
   const { max_output_tokens, max_tokens, max_completion_tokens, temperature, top_p, reasoning_effort, ...rest } = body;
@@ -62,6 +63,8 @@ export class CodexExecutor extends DefaultExecutor {
       ...(credentials?.accessToken ? { authorization: `Bearer ${credentials.accessToken}` } : {}),
       ...(credentials?.providerSpecificData?.chatgptAccountId ? { "chatgpt-account-id": credentials.providerSpecificData.chatgptAccountId } : {}),
       accept: "text/event-stream",
+      "User-Agent": `codex_cli_rs/${CODEX_CLI_VERSION}`,
+      version: CODEX_CLI_VERSION,
       originator: "codex_cli_rs",
     };
   }
