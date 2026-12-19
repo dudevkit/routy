@@ -20,6 +20,12 @@ export const PROVIDERS = Object.freeze(
     "baseUrl": "https://chatgpt.com/backend-api/codex",
     "format": "openai",
     "models": [
+      { "id": "gpt-6.3-astra", "name": "GPT 6.3 Astra" },
+      { "id": "gpt-6.3-astra[1m]", "name": "GPT 6.3 Astra (extended context)" },
+      { "id": "gpt-6.2-sol", "name": "GPT 6.2 Sol" },
+      { "id": "gpt-6.2-sol[1m]", "name": "GPT 6.2 Sol (extended context)" },
+      { "id": "gpt-6.2-astra", "name": "GPT 6.2 Astra" },
+      { "id": "gpt-6.2-astra[1m]", "name": "GPT 6.2 Astra (extended context)" },
       { "id": "gpt-6.1-sol", "name": "GPT 6.1 Sol" },
       { "id": "gpt-6.1-terra", "name": "GPT 6.1 Terra" },
       { "id": "gpt-6-astra", "name": "GPT 6.0 Astra" },
