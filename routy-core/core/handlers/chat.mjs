@@ -382,14 +382,13 @@ export function createChatHandler(repos, { streamIdleTimeoutMs } = {}) {
         // one provider's level vocabulary is not another's. Applied to the source body, before
         // translation, so every target format derives its own native field from it — and the
         // passthrough path (source body IS the outbound body) is covered by the same call.
-        const thinkApplied = applyThinking(sourceBody, r.node.data?.thinking);
-        const thinkingPolicySet = thinkApplied !== sourceBody;
-        if (thinkingPolicySet) {
+        const policyBody = applyThinking(sourceBody, r.node.data?.thinking);
+        const thinkingPolicySet = !!r.node.data?.thinking && r.node.data.thinking !== "auto";
+        if (policyBody !== sourceBody) {
           log.info("THINK", `${r.node.prefix} sets thinking to ${r.node.data.thinking === "off" ? "off (no reasoning sent)" : r.node.data.thinking} — overriding the caller`, {
             model: r.model, requested: sourceBody.reasoning_effort ?? sourceBody.reasoning ?? sourceBody.thinking ?? null,
           });
         }
-        const policyBody = thinkingPolicySet ? thinkApplied : sourceBody;
         let outbound = { ...policyBody, model: r.model };
         let toolNameMap = null;
         let customToolNames = null;
@@ -465,6 +464,7 @@ export function createChatHandler(repos, { streamIdleTimeoutMs } = {}) {
         };
         const result = await executor.execute({
           model: r.model, body: outbound, stream, signal: clientAbort.signal, log,
+          omitReasoning: !!retryBody,
           // When the downstream client IS the opencode app it carries its own session,
           // project and UA — they pass through; anyone else gets the node's stable session.
           clientHeaders: req.headers,

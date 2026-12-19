@@ -100,6 +100,11 @@ node's key still supplies `authorization`, and a media call's own credential sty
 `headers`, so a relay that would reject a bare script does not report a healthy provider as
 broken.
 
+For Codex, **Auto** uses the client's effort, then a model suffix such as `-high`,
+then `medium` for Responses Lite or `low` for regular Responses. Lite maps `none`
+and `minimal` to `low`. Choose **Off** to omit reasoning entirely. Hosted `web_search`
+uses regular Responses even on a Lite model. Lite requests only ask for a readable
+summary when the client supplies one.
 `thinking` exists because the **client is the wrong place** for a reasoning level. Providers
 disagree about the vocabulary, and a caller's own value can be one the upstream refuses — a
 ChatGPT/Codex backend answers `400` to a reasoning request whose shape it does not serve, which

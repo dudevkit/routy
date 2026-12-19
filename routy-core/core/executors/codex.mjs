@@ -7,16 +7,8 @@ export function isCodexOAuth(node) {
   return node?.data?.authProvider === "codex-oauth" || node?.data?.provider === "codex";
 }
 
-// ChatGPT's Codex backend only accepts streaming Responses requests and does not
-// support persistence or the public API's sampling/output-limit parameters.
-//
-// It also serves TWO shapes for a reasoning request, and the model decides which one it
-// accepts — sending the other is a 400. The "lite" family (gpt-6.x sol/terra/luna) takes
-// `{ effort, context: "all_turns" }`; every other codex model takes `{ effort, summary: "auto" }`.
-// The set mirrors 9Router's registry (`open-sse/providers/registry/codex.js`,
-// `responsesLite: true`), the same source the rest of this backend contract came from:
-// astra, gpt-5.6-* and gpt-reserve are NOT lite.
-const CODEX_LITE_RE = /^gpt-6(?:\.\d+)?-(?:sol|terra|luna)$|^gpt-6\.3-astra$/;
+// Only models marked responsesLite in the Codex registry use the prefix protocol.
+const LITE_MODELS = new Set(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"]);
 const CODEX_CLI_VERSION = "0.177.1";
 const CODEX_ALLOWED_FIELDS = new Set([
   "model", "input", "instructions", "tools", "tool_choice", "stream", "store",
@@ -29,71 +21,137 @@ const CODEX_HOSTED_TOOLS = new Set([
 ]);
 const SERVER_ITEM_ID = /^(rs|fc|resp|msg)_/;
 
-function normalizeCodexInput(input) {
-  if (!Array.isArray(input)) return input;
+function normalizeCodexInput(input, lite) {
+  if (typeof input === "string") return [{ type: "message", role: "user", content: [{ type: "input_text", text: input }] }];
+  if (!Array.isArray(input)) return [];
   return input.filter((item) => !(typeof item === "string" && SERVER_ITEM_ID.test(item))
     && !(item && typeof item === "object" && item.type === "item_reference")).map((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return item;
     const copy = { ...item };
     if (copy.role === "system" && (!copy.type || copy.type === "message")) copy.role = "developer";
-    if (typeof copy.id === "string" && SERVER_ITEM_ID.test(copy.id)) delete copy.id;
+    if (typeof copy.id === "string" && SERVER_ITEM_ID.test(copy.id)
+      && !(lite && copy.role === "developer" && copy.id.startsWith("msg_"))) delete copy.id;
     return copy;
   });
 }
 
+function unsupportedPattern(pattern) {
+  if (typeof pattern !== "string") return false;
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === "\\") {
+      if (pattern[i + 2] === "{" && /[pP]/.test(pattern[i + 1])) return true;
+      i++;
+    } else if (pattern[i] === "]") inClass = false;
+    else if (pattern[i] === "[") inClass = true;
+    else if (!inClass && pattern[i] === "(" && /^\(\?<?[=!]/.test(pattern.slice(i, i + 4))) return true;
+  }
+  return false;
+}
+
+// Only remove constraints rejected by Codex. Map keys and literal values are not keywords.
+function cleanSchema(schema, map = false) {
+  if (!schema || typeof schema !== "object") return schema;
+  let result = schema;
+  for (const key of Object.keys(schema)) {
+    const value = schema[key];
+    if (!map && ["default", "enum", "const", "examples"].includes(key)) continue;
+    const remove = !map && (key === "uniqueItems" || (key === "pattern" && unsupportedPattern(value)));
+    const next = remove ? undefined : cleanSchema(value, !map && ["properties", "$defs", "definitions", "patternProperties"].includes(key));
+    if (next === value) continue;
+    if (result === schema) result = Array.isArray(schema) ? schema.slice() : { ...schema };
+    if (remove) delete result[key];
+    else result[key] = next;
+  }
+  return result;
+}
+
 function normalizeCodexTools(tools) {
-  if (!Array.isArray(tools)) return tools;
+  if (!Array.isArray(tools)) return [];
   return tools.map((tool) => {
     if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null;
-    if (tool.type === "namespace" || tool.type === "custom" || CODEX_HOSTED_TOOLS.has(tool.type)) return tool;
+    if (tool.type === "namespace" && Array.isArray(tool.tools)) {
+      return { ...tool, tools: tool.tools.map(t => t?.parameters ? { ...t, parameters: cleanSchema(t.parameters) } : t) };
+    }
+    if (tool.type === "custom" || CODEX_HOSTED_TOOLS.has(tool.type)) return tool;
     if (tool.type !== "function") return null;
-    const fn = tool.function && typeof tool.function === "object" ? tool.function : tool;
+    const fn = tool.function && typeof tool.function === "object" ? { ...tool.function, ...tool } : tool;
     if (typeof fn.name !== "string" || !fn.name.trim()) return null;
     return { type: "function", name: fn.name.trim().slice(0, 128),
       ...(fn.description ? { description: fn.description } : {}),
-      parameters: fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} },
+      parameters: fn.parameters && typeof fn.parameters === "object" && !Array.isArray(fn.parameters) ? cleanSchema(fn.parameters) : { type: "object", properties: {} },
       ...(typeof fn.strict === "boolean" ? { strict: fn.strict } : {}) };
   }).filter(Boolean);
 }
 
-export function transformCodexBody(model, body) {
-  const { max_output_tokens, max_tokens, max_completion_tokens, temperature, top_p, reasoning_effort, ...rest } = body;
-  const upstreamModel = model.replace(/\[1m\]$/, "").replace(/^(gpt-5\.6-(?:sol|terra|luna))-review$/, "$1");
-  const out = { ...rest, model: upstreamModel, instructions: body.instructions || "You are a helpful assistant.", stream: true, store: false };
-  out.input = normalizeCodexInput(out.input);
-  if (out.tools) {
-    out.tools = normalizeCodexTools(out.tools);
-    if (out.tool_choice && typeof out.tool_choice === "object" && out.tool_choice.type === "function"
-      && !out.tools.some((tool) => tool.name === out.tool_choice.name)) delete out.tool_choice;
+function normalizeEffort(model, effort) {
+  if (LITE_MODELS.has(model) && (effort === "minimal" || effort === "none")) return "low";
+  if (effort !== "ultra" && effort !== "max") return effort;
+  if (effort === "ultra" && /^gpt-5\.6-(sol|terra)$/.test(model)) return effort;
+  return /^gpt-(6[.-]|5\.6-)/.test(model) ? "max" : "xhigh";
+}
+
+export function transformCodexBody(model, body, mode = "auto") {
+  const base = model.replace(/\[1m\]$/, "");
+  const suffix = base.match(/-(none|minimal|low|medium|high|xhigh)$/);
+  const upstream = (suffix ? base.slice(0, suffix.index) : base).replace(/^(gpt-5\.6-(?:sol|terra|luna))-review$/, "$1");
+  const out = { model: upstream, stream: true, store: false };
+  for (const key of CODEX_ALLOWED_FIELDS) if (!(key in out) && body[key] !== undefined) out[key] = body[key];
+  if (out.service_tier !== "priority") delete out.service_tier;
+
+  const prefixes = Array.isArray(body.input) ? body.input.filter(item => item?.type === "additional_tools") : [];
+  const tools = normalizeCodexTools(body.tools);
+  if (prefixes.length) {
+    const names = new Set(tools.map(t => `${t.type}:${t.name ?? ""}`));
+    for (const prefix of prefixes) {
+      for (const tool of normalizeCodexTools(prefix.tools)) {
+        const key = `${tool.type}:${tool.name ?? ""}`;
+        if (!names.has(key)) tools.push(tool);
+        names.add(key);
+      }
+    }
+  }
+  const lite = LITE_MODELS.has(upstream) && !tools.some(t => t.type === "web_search");
+  const input = normalizeCodexInput(body.input, lite);
+  out.input = prefixes.length ? input.filter(item => item?.type !== "additional_tools") : input;
+  if (!out.input.length) out.input.push({ type: "message", role: "user", content: [{ type: "input_text", text: "..." }] });
+  if (out.tool_choice?.type === "function") {
+    const name = out.tool_choice.name ?? out.tool_choice.function?.name;
+    if (name && tools.some(t => t.name === name || t.tools?.some?.(sub => sub?.name === name))) out.tool_choice = { type: "function", name };
+    else delete out.tool_choice;
+  }
+  const instructions = typeof body.instructions === "string" && body.instructions.trim() ? body.instructions : "You are a helpful assistant.";
+  if (lite) {
+    // Lite consumes instructions and tools from the cacheable input prefix. Never prepend twice.
+    if (!prefixes.length) out.input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] });
+    out.input.unshift({ type: "additional_tools", role: "developer", tools });
+    out.instructions = "";
+    out.tools = null;
+    out.tool_choice ||= "auto";
+    out.parallel_tool_calls = false;
+  } else {
+    if (!prefixes.length) out.instructions = instructions;
+    if (body.tools || prefixes.length) out.tools = tools;
+    delete out.parallel_tool_calls;
   }
 
-  // The backend refuses the OpenAI parameter name outright — measured on the wire:
-  // `{"detail":"Unsupported parameter: reasoning_effort"}`. Its vocabulary is the Responses
-  // one (`reasoning.effort` plus a summary or, on the lite family, a context), and the
-  // translation tree re-emits the OpenAI name for this wire, so the conversion has to happen
-  // here, at the boundary that knows which backend it is. Converted, never merely deleted:
-  // dropping the field alone would stop asking for the reasoning the caller asked for,
-  // silently. 9Router's codex executor does the same.
-  const requested = out.reasoning?.effort ?? reasoning_effort;
-  const effort = typeof requested === "string" && requested.toLowerCase() !== "none" ? requested : null;
-  if (effort) {
-    out.reasoning = CODEX_LITE_RE.test(upstreamModel)
-      ? { effort, context: "all_turns", summary: out.reasoning?.summary ?? "auto" }
-      : { ...(out.reasoning ?? {}), effort, summary: out.reasoning?.summary ?? "auto" };
-  } else if (out.reasoning) {
-    delete out.reasoning.effort;
-    if (Object.keys(out.reasoning).length === 0) delete out.reasoning;
+  if (mode === "off") {
+    delete out.reasoning;
+    if (Array.isArray(out.include)) {
+      out.include = out.include.filter(item => item !== "reasoning.encrypted_content");
+      if (!out.include.length) delete out.include;
+    }
+  } else {
+    const requested = mode && mode !== "auto" ? mode : body.reasoning?.effort ?? body.reasoning_effort ?? suffix?.[1] ?? (lite ? "medium" : "low");
+    const effort = normalizeEffort(upstream, requested);
+    out.reasoning = { ...body.reasoning, effort };
+    if (lite) out.reasoning.context = "all_turns";
+    else {
+      delete out.reasoning.context;
+      out.reasoning.summary ||= "auto";
+    }
+    if (effort !== "none") out.include = ["reasoning.encrypted_content"];
   }
-
-  // With the store off nothing is kept server-side, so the reasoning a caller asks for can
-  // only come back encrypted and be replayed on the next turn — which is what Codex itself
-  // asks for with this `include`. Measured: a reasoning request without it is refused (400) by
-  // the ChatGPT backend for every codex model and every effort value, while the same request
-  // without reasoning succeeds. A request that asks for no reasoning is left untouched.
-  if (out.reasoning && !(Array.isArray(out.include) && out.include.includes("reasoning.encrypted_content"))) {
-    out.include = [...(Array.isArray(out.include) ? out.include : []), "reasoning.encrypted_content"];
-  }
-  for (const key of Object.keys(out)) if (!CODEX_ALLOWED_FIELDS.has(key)) delete out[key];
   return out;
 }
 
@@ -102,8 +160,6 @@ export class CodexExecutor extends DefaultExecutor {
 
   buildHeaders(auth = null, contentType = null, extra = null) {
     const credentials = this.connection?.credentials;
-    const model = this._codexModel || "";
-    const lite = CODEX_LITE_RE.test(model);
     return {
       ...super.buildHeaders(auth, contentType, extra),
       ...(credentials?.accessToken ? { authorization: `Bearer ${credentials.accessToken}` } : {}),
@@ -111,7 +167,6 @@ export class CodexExecutor extends DefaultExecutor {
       accept: "text/event-stream",
       "User-Agent": `codex_cli_rs/${CODEX_CLI_VERSION}`,
       version: CODEX_CLI_VERSION,
-      ...(lite ? { "x-openai-internal-codex-responses-lite": "true" } : {}),
       originator: "codex_cli_rs",
     };
   }
@@ -128,8 +183,9 @@ export class CodexExecutor extends DefaultExecutor {
     return `Codex upstream HTTP ${status}${body ? `: ${body}` : ""}`;
   }
 
-  execute({ model, body, ...rest }) {
-    this._codexModel = model.replace(/\\[1m\\]$/, "");
-    return super.execute({ ...rest, model, body: transformCodexBody(model, body), stream: true });
+  execute({ model, body, headers, omitReasoning = false, ...rest }) {
+    const out = transformCodexBody(model, body, omitReasoning ? "off" : this.node.data?.thinking);
+    if (out.input[0]?.type === "additional_tools") headers = { ...headers, "x-openai-internal-codex-responses-lite": "true" };
+    return super.execute({ ...rest, headers, model: out.model, body: out, stream: true });
   }
 }

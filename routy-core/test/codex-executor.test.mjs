@@ -25,20 +25,44 @@ describe("Codex executor", () => {
     try {
       const body = { input: [{ role: "user", content: "hi" }], instructions: "Be precise", max_output_tokens: 20, temperature: 0.5, store: true };
       await new CodexExecutor(node, connection).execute({ model: "gpt-5.3-codex", body, stream: false });
-      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ stream: true, body: { input: body.input, instructions: "Be precise", model: "gpt-5.3-codex", stream: true, store: false } }));
+      expect(execute.mock.calls[0][0].body).toMatchObject({ input: body.input, instructions: "Be precise", model: "gpt-5.3-codex", stream: true, store: false, reasoning: { effort: "low", summary: "auto" } });
+      expect(execute.mock.calls[0][0].body).not.toHaveProperty("temperature");
+      expect(execute.mock.calls[0][0].body).not.toHaveProperty("max_output_tokens");
       expect(body.store).toBe(true);
       expect(transformCodexBody("m", { input: [] }).instructions).toBeTruthy();
     } finally { execute.mockRestore(); }
   });
 
-  it("asks for encrypted reasoning only when the request asks for reasoning", () => {
-    // store:false keeps nothing server-side, so the reasoning a caller asks for can only come
-    // back encrypted and be replayed next turn — the backend refuses the request without it.
-    expect(transformCodexBody("m", { input: [] }).include).toBeUndefined();
-    expect(transformCodexBody("m", { input: [], reasoning: { effort: "high" } }).include).toEqual(["reasoning.encrypted_content"]);
-    // A caller (or the translator) that already asked for it is not doubled.
-    expect(transformCodexBody("m", { input: [], reasoning: { effort: "high" }, include: ["reasoning.encrypted_content"] }).include)
-      .toEqual(["reasoning.encrypted_content"]);
+  it("keeps transport, model and tool placement aligned across Lite and hosted search", async () => {
+    const execute = vi.spyOn(DefaultExecutor.prototype, "execute").mockResolvedValue({ ok: true });
+    try {
+      const executor = new CodexExecutor(node, connection);
+      const body = { instructions: "Be precise", input: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "lookup" } }] };
+      await executor.execute({ model: "gpt-6.3-astra[1m]", body });
+      const lite = execute.mock.calls[0][0];
+      expect(lite.model).toBe("gpt-6.3-astra");
+      expect(lite.headers["x-openai-internal-codex-responses-lite"]).toBe("true");
+      expect(lite.body).toMatchObject({ tools: null, instructions: "", parallel_tool_calls: false, reasoning: { effort: "medium", context: "all_turns" } });
+      expect(lite.body.input[0]).toMatchObject({ type: "additional_tools", tools: [{ name: "lookup" }] });
+      expect(lite.body.input[1].content[0].text).toBe("Be precise");
+      expect(transformCodexBody(lite.model, lite.body).input).toEqual(lite.body.input);
+      await executor.execute({ model: lite.model, body: { ...lite.body, tools: [{ type: "web_search" }, ...body.tools] } });
+      const regular = execute.mock.calls[1][0];
+      expect(regular.headers?.["x-openai-internal-codex-responses-lite"]).toBeUndefined();
+      expect(regular.body.tools.map(t => t.type)).toEqual(["web_search", "function"]);
+      expect(regular.body.input[0].content[0].text).toBe("Be precise");
+      expect(regular.body.reasoning.context).toBeUndefined();
+      expect(regular.body.parallel_tool_calls).toBeUndefined();
+    } finally { execute.mockRestore(); }
+  });
+
+  it("cleans incompatible schema constraints without changing literal data or the next route", () => {
+    const parameters = { properties: { uniqueItems: { pattern: "(?=x)" }, name: { pattern: "^[a-z]+" } }, uniqueItems: true, default: { uniqueItems: true } };
+    const body = transformCodexBody("gpt-5.6-sol-review", { input: "hi", service_tier: "default", tools: [{ type: "function", name: "lookup", parameters }] });
+    expect(body.model).toBe("gpt-5.6-sol");
+    expect(body.service_tier).toBeUndefined();
+    expect(body.tools[0].parameters).toEqual({ properties: { uniqueItems: {}, name: { pattern: "^[a-z]+" } }, default: { uniqueItems: true } });
+    expect(parameters.properties.uniqueItems.pattern).toBe("(?=x)");
   });
 
   it("keeps the upstream error body, sanitized, instead of a bare status", () => {
@@ -57,41 +81,31 @@ describe("Codex executor", () => {
     // 400 {"detail":"Unsupported parameter: reasoning_effort"} — the translation tree re-emits
     // the OpenAI parameter name for this wire, so the conversion belongs at this boundary.
     const translated = translateRequest(FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, "gpt-6.1-terra", { messages: [{ role: "user", content: "hi" }], reasoning_effort: "high" }, true);
-    expect(translated.reasoning_effort).toBe("high"); // the leak this test pins
 
     const body = transformCodexBody("gpt-6.1-terra", translated);
     expect(body.reasoning_effort).toBeUndefined();
     expect(body.include).toEqual(["reasoning.encrypted_content"]);
-    // terra is a "lite" model: it carries a context instead of the summary form — but it still
-    // asks for a summary, because that is the only channel the backend sends readable thinking
-    // on (see the test below).
-    expect(body.reasoning).toEqual({ effort: "high", context: "all_turns", summary: "auto" });
+    expect(body.reasoning).toEqual({ effort: "high", context: "all_turns" });
 
     // Every other codex model takes the summary form instead.
     const plain = transformCodexBody("gpt-5.6-terra", { input: [], reasoning_effort: "high" });
     expect(plain.reasoning).toEqual({ effort: "high", summary: "auto" });
     // The [1m] marker is context, not identity — it must not change which family a model is in.
     expect(transformCodexBody("gpt-6.1-terra[1m]", { input: [], reasoning_effort: "high" }).reasoning)
-      .toEqual({ effort: "high", context: "all_turns", summary: "auto" });
+      .toEqual({ effort: "high", context: "all_turns" });
   });
 
-  it("asks for a reasoning summary on the lite family too", () => {
-    // Measured against the live backend: with only `{ effort, context }` the lite models
-    // (gpt-6.x sol/terra/luna) returned no readable thinking at all — the request completed,
-    // the usage showed the tokens had been spent, and the client saw nothing. Asking for the
-    // summary alongside the context is what makes the thinking visible as reasoning_content.
-    const lite = transformCodexBody("gpt-6.1-terra", { input: [], reasoning_effort: "high" });
-    expect(lite.reasoning.summary).toBe("auto");
-    // A caller that asked for the summary form explicitly keeps it.
-    expect(transformCodexBody("gpt-6.1-terra", { input: [], reasoning: { effort: "high", summary: "concise" } }).reasoning.summary)
-      .toBe("concise");
-  });
-
-  it("asks for no reasoning when the caller asks for none", () => {
-    const body = transformCodexBody("m", { input: [], reasoning_effort: "none" });
-    expect(body.reasoning_effort).toBeUndefined();
-    expect(body.reasoning).toBeUndefined();
-    expect(body.include).toBeUndefined();
+  it("normalizes effort per model, prioritizes explicit reasoning and respects Off", () => {
+    const model = "gpt-6.1-terra";
+    expect(transformCodexBody(model, { reasoning: { effort: "minimal", summary: "concise" }, reasoning_effort: "high" }).reasoning)
+      .toEqual({ effort: "low", summary: "concise", context: "all_turns" });
+    expect(transformCodexBody(model, { reasoning_effort: "none" }).reasoning.effort).toBe("low");
+    expect(transformCodexBody(model, { reasoning_effort: "ultra" }).reasoning.effort).toBe("max");
+    expect(transformCodexBody("gpt-5.3-codex-high", {}).reasoning.effort).toBe("high");
+    expect(transformCodexBody("gpt-5.3-codex", { reasoning_effort: "max" }).reasoning.effort).toBe("xhigh");
+    const off = transformCodexBody(model, { reasoning_effort: "high", include: ["reasoning.encrypted_content"] }, "off");
+    expect(off.reasoning).toBeUndefined();
+    expect(off.include).toBeUndefined();
   });
 
   it.each([FORMATS.OPENAI, FORMATS.CLAUDE])("converts %s tools into Responses input", (format) => {
